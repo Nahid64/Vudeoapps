@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Auto Video Re-Editor</title>
+<style>
+  :root{--bg:#f6f7f9;--card:#fff;--text:#14171c;--muted:#6a7280;--line:#e3e6eb;--accent:#4f46e5;--ok:#16a34a;--err:#dc2626}
+  @media (prefers-color-scheme:dark){:root{--bg:#0e1013;--card:#171a1f;--text:#eef0f3;--muted:#98a1ae;--line:#272c34;--accent:#818cf8;--ok:#4ade80;--err:#f87171}}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+  main{max-width:640px;margin:0 auto;padding:20px 16px 40px}
+  h1{font-size:1.4rem;margin:8px 0 4px}
+  p.sub{color:var(--muted);margin:0 0 20px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:16px}
+  .drop{display:block;text-align:center;border:2px dashed var(--line);border-radius:12px;padding:34px 12px;cursor:pointer}
+  .drop.over{border-color:var(--accent)}
+  .drop strong{display:block;margin-bottom:4px}
+  .drop span{color:var(--muted);font-size:.9rem}
+  input[type=file]{display:none}
+  button,.btn{appearance:none;border:0;background:var(--accent);color:#fff;font:inherit;font-weight:600;padding:12px 18px;border-radius:10px;cursor:pointer;text-decoration:none;display:inline-block}
+  button.secondary{background:transparent;color:var(--text);border:1px solid var(--line)}
+  ol{list-style:none;margin:0 0 14px;padding:0}
+  li{display:flex;align-items:center;gap:10px;padding:7px 0;color:var(--muted)}
+  li .dot{width:22px;height:22px;border-radius:50%;border:2px solid var(--line);display:grid;place-items:center;font-size:.75rem;flex:none}
+  li.active{color:var(--text);font-weight:600}
+  li.active .dot{border-color:var(--accent);border-top-color:transparent;animation:spin 1s linear infinite}
+  li.done{color:var(--text)}
+  li.done .dot{background:var(--ok);border-color:var(--ok);color:#fff}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .bar{height:10px;background:var(--line);border-radius:99px;overflow:hidden}
+  .bar>div{height:100%;width:0;background:var(--accent);transition:width .3s}
+  .msg{color:var(--muted);font-size:.9rem;margin-top:8px;min-height:1.3em}
+  .error{color:var(--err);font-weight:600}
+  video{width:100%;border-radius:10px;background:#000;max-height:60vh}
+  .stats{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;font-size:.9rem;color:var(--muted);margin:12px 0}
+  .stats b{color:var(--text)}
+  .row{display:flex;gap:10px;flex-wrap:wrap;margin-top:6px}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <h1>Auto Video Re-Editor</h1>
+  <p class="sub">Upload one video. It is trimmed, re-paced and re-exported automatically.</p>
+
+  <section class="card" id="pick">
+    <label class="drop" id="drop">
+      <strong>Tap to choose a video</strong>
+      <span>MP4, MOV or MKV <span id="limit"></span></span>
+      <input type="file" id="file" accept=".mp4,.mov,.mkv,video/mp4,video/quicktime,video/x-matroska">
+    </label>
+    <div class="msg error" id="pickErr"></div>
+  </section>
+
+  <section class="card" id="progress" hidden>
+    <ol id="steps">
+      <li data-s="uploading"><span class="dot"></span>Uploading</li>
+      <li data-s="analyzing"><span class="dot"></span>Analyzing</li>
+      <li data-s="editing"><span class="dot"></span>Auto-Editing</li>
+      <li data-s="rendering"><span class="dot"></span>Rendering</li>
+      <li data-s="done"><span class="dot"></span>Done</li>
+    </ol>
+    <div class="bar"><div id="fill"></div></div>
+    <div class="msg" id="msg"></div>
+    <div class="row" id="failRow" hidden><button id="retry">Try another video</button></div>
+  </section>
+
+  <section class="card" id="result" hidden>
+    <video id="player" controls playsinline preload="metadata"></video>
+    <div class="stats" id="stats"></div>
+    <div class="row">
+      <a class="btn" id="dl" download>Download MP4</a>
+      <button class="secondary" id="again">Edit another video</button>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const ORDER = ['uploading', 'analyzing', 'editing', 'rendering', 'done'];
+let key = localStorage.getItem('accessKey') || '';
+let maxMB = 2048, pollTimer = null;
+
+const api = (p) => p + (key ? (p.includes('?') ? '&' : '?') + 'key=' + encodeURIComponent(key) : '');
+const fmtMB = (b) => (b / 1048576).toFixed(b > 1e8 ? 0 : 1) + ' MB';
+const fmtT = (s) => { s = Math.round(s); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+
+fetch('/api/config').then(r => r.json()).then(c => { maxMB = c.maxUploadMB; $('#limit').textContent = `(up to ${maxMB} MB)`; }).catch(() => {});
+
+function show(id) { for (const s of ['pick', 'progress', 'result']) $('#' + s).hidden = s !== id; }
+function setStep(name, pct, text) {
+  const idx = ORDER.indexOf(name);
+  document.querySelectorAll('#steps li').forEach((li, i) => {
+    li.classList.toggle('done', i < idx || name === 'done');
+    li.classList.toggle('active', i === idx && name !== 'done');
+    li.querySelector('.dot').textContent = (i < idx || name === 'done') ? '✓' : '';
+  });
+  $('#fill').style.width = (pct || 0) + '%';
+  $('#msg').className = 'msg'; $('#msg').textContent = text || '';
+}
+function fail(text) {
+  clearTimeout(pollTimer);
+  document.querySelectorAll('#steps li').forEach(li => li.classList.remove('active'));
+  $('#msg').className = 'msg error'; $('#msg').textContent = text;
+  $('#failRow').hidden = false;
+}
+function reset() { clearTimeout(pollTimer); $('#file').value = ''; $('#pickErr').textContent = ''; $('#failRow').hidden = true; $('#player').removeAttribute('src'); show('pick'); }
+
+function start(file) {
+  $('#pickErr').textContent = '';
+  if (!/\.(mp4|mov|mkv)$/i.test(file.name)) { $('#pickErr').textContent = 'Please choose an MP4, MOV or MKV file.'; return; }
+  if (file.size > maxMB * 1048576) { $('#pickErr').textContent = `File is too large (limit ${maxMB} MB).`; return; }
+  show('progress'); $('#failRow').hidden = true;
+  setStep('uploading', 0, 'Starting upload…');
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', api('/api/upload'));
+  xhr.upload.onprogress = (e) => { if (e.lengthComputable) setStep('uploading', e.loaded / e.total * 100, `Uploading… ${fmtMB(e.loaded)} of ${fmtMB(e.total)}`); };
+  xhr.onload = () => {
+    let r = {}; try { r = JSON.parse(xhr.responseText); } catch {}
+    if (xhr.status === 401) {
+      const k = prompt('Enter the access key for this app:');
+      if (k) { key = k; localStorage.setItem('accessKey', k); return start(file); }
+      return fail('Access key required.');
+    }
+    if (xhr.status >= 200 && xhr.status < 300 && r.id) return poll(r.id, 0);
+    fail(r.error || `Upload failed (HTTP ${xhr.status}).`);
+  };
+  xhr.onerror = () => fail('Network error during upload. Check your connection and try again.');
+  xhr.ontimeout = () => fail('Upload timed out.');
+  const fd = new FormData(); fd.append('video', file);
+  xhr.send(fd);
+}
+
+async function poll(id, errors) {
+  try {
+    const r = await fetch(api('/api/jobs/' + id));
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'Status error');
+    if (j.status === 'error') return fail(j.error || 'Processing failed.');
+    if (j.status === 'done') return finish(id, j);
+    const label = j.status === 'rendering' ? `${j.message} ${Math.round(j.progress)}%` : j.message;
+    setStep(j.status, j.status === 'rendering' ? j.progress : (j.status === 'analyzing' ? 15 : 45), label);
+    pollTimer = setTimeout(() => poll(id, 0), 1000);
+  } catch (e) {
+    if (errors >= 5) return fail('Lost connection to the server. ' + e.message);
+    pollTimer = setTimeout(() => poll(id, errors + 1), 2000);
+  }
+}
+
+function finish(id, j) {
+  setStep('done', 100, 'Finished');
+  const s = j.stats || {};
+  $('#player').src = api(`/api/jobs/${id}/preview`);
+  $('#dl').href = api(`/api/jobs/${id}/download`);
+  $('#dl').setAttribute('download', j.fileName || 'edited.mp4');
+  $('#stats').innerHTML =
+    `<div>Original: <b>${fmtT(s.originalDuration)}</b></div><div>New length: <b>${fmtT(s.outputDuration)}</b></div>` +
+    `<div>Dead air removed: <b>${s.silenceRemoved}s</b></div><div>Segments: <b>${s.segments}</b></div>` +
+    `<div>Speed: <b>${s.speed}x</b></div><div>Resolution: <b>${s.resolution}</b></div>`;
+  show('result');
+}
+
+const input = $('#file');
+input.addEventListener('change', () => input.files[0] && start(input.files[0]));
+const drop = $('#drop');
+['dragover', 'dragenter'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', e => e.dataTransfer.files[0] && start(e.dataTransfer.files[0]));
+$('#retry').onclick = reset; $('#again').onclick = reset;
+</script>
+</body>
+</html>
